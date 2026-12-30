@@ -1,0 +1,7 @@
+# Git instructions
+
+```
+git add . 
+git commit -m "Initial commit"
+gh repo create --source=. --public --push
+```

@@ -1,13 +1,15 @@
+import base64
 import csv
 import json
 import os
-import re
 import time
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import requests
+from PIL import Image
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
@@ -59,24 +61,19 @@ SITE_NAME = require_env("CASCADE_SITE_NAME")
 SOURCE_FOLDER_PATH = os.environ.get("CASCADE_SOURCE_FOLDER_PATH", "_assets/images/test")
 DEST_FOLDER_PATH = os.environ.get("CASCADE_DEST_FOLDER_PATH", "_assets/images/static")
 
-# Optional external URL prefix for hardcoded/Velocity replacements
-LIVE_SITE_DOMAIN: str | None = os.environ.get("CASCADE_LIVE_SITE_DOMAIN", "https://yourdomain.com")
-
-# Safety toggles: False executes live moves, edits, and publishes
+# Safety toggles: False executes live moves and variant uploads
 DRY_RUN = env_bool("CASCADE_DRY_RUN", False)
 SMOKE_TEST_ONLY = env_bool("CASCADE_SMOKE_TEST_ONLY", False)
 
 # Networking & retry settings
 CONNECT_TIMEOUT = 5.0
-READ_TIMEOUT = 30.0
+READ_TIMEOUT = 90.0
 MAX_RETRIES = 4
 BASE_BACKOFF_SECONDS = 1.0
 REQUEST_DELAY_SECONDS = 0.2
 
-# Asset Factory configuration (prefer ID over display name)
-# VERIFY SWAGGER: Confirm whether your endpoint expects ID, path, or name.
-ASSET_FACTORY_ID = os.environ.get("CASCADE_ASSET_FACTORY_ID", "5ba6ec100a0000eb536e01a3ea27016d").strip()
-ASSET_FACTORY_NAME = os.environ.get("CASCADE_ASSET_FACTORY_NAME", "Responsive Image").strip()
+# Development stand-in for the Responsive Image factory sizes.
+VARIANT_SIZES = ((1200, 800), (600, 400))
 
 # Audit/manifest output directory
 LOG_DIR = Path(os.environ.get("CASCADE_LOG_DIR", str(PROJECT_DIR / "cascade_migration_logs")))
@@ -84,19 +81,13 @@ LOG_DIR = Path(os.environ.get("CASCADE_LOG_DIR", str(PROJECT_DIR / "cascade_migr
 # VERIFY SWAGGER: Confirm auth transport (Bearer header vs. payload/query apiKey).
 AUTH_MODE = os.environ.get("CASCADE_AUTH_MODE", "bearer")  # "bearer" | "query_apikey"
 
-# Filter to raster hero formats before calling the plug-in
+# Filter to raster hero formats before generating resized variants
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
-
-# Only mutate these content fields during untracked reference updates.
-# VERIFY SWAGGER: Confirm exact property names on page/block/format payloads.
-SCOPED_TEXT_KEYS = {
-    "xhtml",
-    "text",
-    "script",
-    "code",
-    "velocity",
-    "content",
-    "value",
+IMAGE_FORMATS = {
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+    ".png": "PNG",
+    ".webp": "WEBP",
 }
 # ==============================================================================
 
@@ -228,13 +219,6 @@ def get_folder(session: requests.Session, folder_path: str) -> dict[str, Any]:
     return folder
 
 
-def get_relationships(session: requests.Session, asset_type: str, asset_id: str) -> list[dict[str, Any]]:
-    # VERIFY SWAGGER: Confirm relationships route and response key ("relationships" vs "subscribers").
-    data = request_with_retries(session, "GET", f"relationships/{asset_type}/{asset_id}")
-    rels = data.get("relationships", [])
-    return rels if isinstance(rels, list) else []
-
-
 def move_file(session: requests.Session, file_id: str, dest_folder_id: str) -> dict[str, Any]:
     # VERIFY SWAGGER: Confirm move/{type}/{id} vs move with identifier + moveParameters.
     payload = {
@@ -249,25 +233,6 @@ def move_file(session: requests.Session, file_id: str, dest_folder_id: str) -> d
     return request_with_retries(session, "POST", f"move/file/{file_id}", payload=payload)
 
 
-def publish_asset(session: requests.Session, asset_type: str, asset_id: str) -> dict[str, Any]:
-    # VERIFY SWAGGER: Confirm publish route and destination/publish-set parameters.
-    return request_with_retries(session, "POST", f"publish/{asset_type}/{asset_id}", payload={})
-
-
-def search_untracked_references(session: requests.Session, search_term: str) -> list[dict[str, Any]]:
-    # VERIFY SWAGGER: Confirm search endpoint, request body schema, and matches key.
-    payload = {
-        "searchInformation": {
-            "searchTerms": search_term,
-            "searchFields": ["xml"],
-            "searchTypes": ["page", "block", "format"],
-        }
-    }
-    data = request_with_retries(session, "POST", "search", payload=payload)
-    matches = data.get("matches", [])
-    return matches if isinstance(matches, list) else []
-
-
 def read_asset(session: requests.Session, asset_type: str, asset_id: str) -> dict[str, Any]:
     # VERIFY SWAGGER: Confirm read/{type}/{id} wrapper key.
     data = request_with_retries(session, "GET", f"read/{asset_type}/{asset_id}")
@@ -277,82 +242,130 @@ def read_asset(session: requests.Session, asset_type: str, asset_id: str) -> dic
     return asset
 
 
-def edit_asset(session: requests.Session, asset_type: str, asset_id: str, asset_obj: dict[str, Any]) -> None:
-    # VERIFY SWAGGER: Confirm edit/{type}/{id} vs edit with { "asset": ... }.
-    request_with_retries(session, "POST", f"edit/{asset_type}/{asset_id}", payload={"asset": asset_obj})
+def cascade_bytes_to_python(data: Any) -> bytes:
+    """Convert Cascade REST file payloads into raw bytes.
+
+    REST returns binary file contents as a Java byte[]: a JSON list of signed
+    ints in the range -128..127. SOAP used base64 instead.
+    """
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return bytes(data)
+    if isinstance(data, list):
+        try:
+            return bytes(int(value) & 0xFF for value in data)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("Cascade file data was not a signed byte array") from exc
+    if isinstance(data, str) and data:
+        # Defensive fallback if an instance ever returns SOAP-style base64.
+        try:
+            return base64.b64decode(data, validate=True)
+        except Exception as exc:
+            raise RuntimeError("Cascade file data string was not valid base64") from exc
+    raise RuntimeError(f"Unsupported Cascade file data type: {type(data).__name__}")
 
 
-def build_replacement_patterns(filename: str) -> list[tuple[re.Pattern[str], str]]:
-    """Build boundary-aware regex replacements to avoid double-replacing substrings."""
-    old_rel = f"/{SOURCE_FOLDER_PATH}/{filename}"
-    new_rel = f"/{DEST_FOLDER_PATH}/{filename}"
-    old_bare = f"{SOURCE_FOLDER_PATH}/{filename}"
-    new_bare = f"{DEST_FOLDER_PATH}/{filename}"
-
-    pairs: list[tuple[str, str]] = []
-    if LIVE_SITE_DOMAIN:
-        domain = LIVE_SITE_DOMAIN.rstrip("/")
-        pairs.append((f"{domain}{old_rel}", f"{domain}{new_rel}"))
-    pairs.append((old_rel, new_rel))
-    pairs.append((old_bare, new_bare))
-
-    # Longest-first prevents partial overlap when domain prefix is present.
-    pairs.sort(key=lambda pair: len(pair[0]), reverse=True)
-
-    patterns: list[tuple[re.Pattern[str], str]] = []
-    for old_str, new_str in pairs:
-        # Match path literals bounded by quotes, whitespace, parens, or string edges.
-        regex = re.compile(rf'(?<![A-Za-z0-9._-]){re.escape(old_str)}(?=$|["\'\s\)<>])')
-        patterns.append((regex, new_str))
-    return patterns
+def python_bytes_to_cascade(data: bytes) -> list[int]:
+    """Convert raw bytes into Cascade REST's signed Java byte[] JSON list."""
+    return [byte - 256 if byte >= 128 else byte for byte in data]
 
 
-def replace_in_scoped_fields(
-    obj: Any,
-    patterns: list[tuple[re.Pattern[str], str]],
+def variant_filename(filename: str, width: int, height: int) -> str:
+    path = Path(filename)
+    return f"{path.stem}-{width}x{height}{path.suffix}"
+
+
+def resize_image_bytes(image_bytes: bytes, filename: str, width: int, height: int) -> bytes:
+    """Resize an image to the exact factory dimensions, stretching if needed."""
+    ext = Path(filename).suffix.lower()
+    image_format = IMAGE_FORMATS.get(ext)
+    if image_format is None:
+        raise RuntimeError(f"Unsupported image extension for resize: {ext}")
+
+    with Image.open(BytesIO(image_bytes)) as image:
+        image.load()
+        if image_format == "JPEG" and image.mode not in {"RGB", "L"}:
+            image = image.convert("RGB")
+        elif image_format == "PNG" and image.mode == "P":
+            image = image.convert("RGBA")
+        resized = image.resize((width, height), Image.Resampling.LANCZOS)
+        output = BytesIO()
+        save_kwargs: dict[str, Any] = {}
+        if image_format in {"JPEG", "WEBP"}:
+            save_kwargs["quality"] = 90
+        resized.save(output, format=image_format, **save_kwargs)
+        return output.getvalue()
+
+
+def create_file_asset(
+    session: requests.Session,
     *,
-    in_allowed_scope: bool = False,
-    change_counter: list[int] | None = None,
-) -> Any:
-    """Recursively update only designated content fields; never mutate IDs/metadata."""
-    if change_counter is None:
-        change_counter = [0]
+    parent_folder_id: str,
+    filename: str,
+    file_bytes: bytes,
+) -> dict[str, Any]:
+    payload = {
+        "asset": {
+            "file": {
+                "name": filename,
+                "siteName": SITE_NAME,
+                "parentFolderId": parent_folder_id,
+                "data": python_bytes_to_cascade(file_bytes),
+            }
+        }
+    }
+    return request_with_retries(session, "POST", "create", payload=payload)
 
-    if isinstance(obj, dict):
-        updated: dict[str, Any] = {}
-        for key, value in obj.items():
-            # Explicitly skip identity/routing metadata even if nested.
-            if key in {"id", "siteId", "siteName", "parentFolderId", "createdBy", "lastModifiedBy"}:
-                updated[key] = value
-                continue
-            key_allowed = in_allowed_scope or (key in SCOPED_TEXT_KEYS)
-            updated[key] = replace_in_scoped_fields(
-                value,
-                patterns,
-                in_allowed_scope=key_allowed,
-                change_counter=change_counter,
-            )
-        return updated
 
-    if isinstance(obj, list):
-        return [
-            replace_in_scoped_fields(
-                item,
-                patterns,
-                in_allowed_scope=in_allowed_scope,
-                change_counter=change_counter,
-            )
-            for item in obj
-        ]
+def create_image_variants(
+    session: requests.Session,
+    *,
+    dest_folder_id: str,
+    filename: str,
+    image_bytes: bytes,
+) -> list[dict[str, Any]]:
+    created: list[dict[str, Any]] = []
+    for width, height in VARIANT_SIZES:
+        variant_name = variant_filename(filename, width, height)
+        variant_bytes = resize_image_bytes(image_bytes, filename, width, height)
+        response = create_file_asset(
+            session,
+            parent_folder_id=dest_folder_id,
+            filename=variant_name,
+            file_bytes=variant_bytes,
+        )
+        created.append(
+            {
+                "name": variant_name,
+                "width": width,
+                "height": height,
+                "bytes": len(variant_bytes),
+                "createdAssetId": response.get("createdAssetId"),
+            }
+        )
+        time.sleep(REQUEST_DELAY_SECONDS)
+    return created
 
-    if isinstance(obj, str) and in_allowed_scope:
-        result = obj
-        for regex, replacement in patterns:
-            result, count = regex.subn(replacement, result)
-            change_counter[0] += count
-        return result
 
-    return obj
+def download_file_bytes(session: requests.Session, file_id: str) -> bytes:
+    """Download a Cascade file asset by ID and return its contents in memory."""
+    asset = read_asset(session, "file", file_id)
+    file_obj = asset.get("file")
+    if not isinstance(file_obj, dict):
+        raise RuntimeError(f"Unexpected file payload for {file_id}")
+
+    data = file_obj.get("data")
+    if data not in (None, "", []):
+        file_bytes = cascade_bytes_to_python(data)
+    else:
+        text = file_obj.get("text")
+        if isinstance(text, str):
+            file_bytes = text.encode("utf-8")
+        else:
+            raise RuntimeError(f"File {file_id} did not include binary data or text")
+
+    if not file_bytes:
+        raise RuntimeError(f"File {file_id} returned empty contents")
+    return file_bytes
 
 
 def main() -> None:
@@ -391,22 +404,23 @@ def main() -> None:
         # 1. Move image (Cascade handles tracked chooser/picker references implicitly)
         if DRY_RUN:
             print(f"[DRY_RUN] 1. Move {old_path} -> {new_path}")
-            logger.record("move", "file", file_id, old_path, new_path, "planned", "")
+            logger.record("move", "move", "file", file_id, old_path, new_path, "planned", "")
         else:
             try:
                 move_file(session, file_id, dest_folder_id)
-                logger.record("move", "file", file_id, old_path, new_path, "moved", "")
+                logger.record("move", "move", "file", file_id, old_path, new_path, "moved", "")
                 print(f"1. Moved: {old_path} -> {new_path}")
             except Exception as exc:
-                logger.record("move", "file", file_id, old_path, new_path, "error", str(exc))
+                logger.record("move", "move", "file", file_id, old_path, new_path, "error", str(exc))
                 print(f"ERROR moving {old_path}: {exc}")
                 continue
             time.sleep(REQUEST_DELAY_SECONDS)
 
-        # Filter to supported raster hero formats before calling the Asset Factory
+        # Filter to supported raster hero formats before generating variants
         if ext not in SUPPORTED_EXTENSIONS:
             logger.record(
-                "factory",
+                "variants",
+                "resize",
                 "file",
                 file_id,
                 old_path,
@@ -414,24 +428,25 @@ def main() -> None:
                 "skipped",
                 f"unsupported ext {ext}",
             )
-            print(f"   Skipping Asset Factory for {filename} (unsupported extension: {ext})")
+            print(f"   Skipping variants for {filename} (unsupported extension: {ext})")
             continue
 
-        # 2. Download image bytes in memory & 3. Call Asset Factory plug-in
+        variant_names = [variant_filename(filename, width, height) for width, height in VARIANT_SIZES]
+        # 2. Download image bytes in memory & 3. Create resized variants in the destination folder
         if DRY_RUN:
-            factory_label = ASSET_FACTORY_ID or ASSET_FACTORY_NAME or "<unset>"
             print(
-                f"[DRY_RUN] 2-3. Download {file_id} in-memory & invoke Asset Factory "
-                f"({factory_label})"
+                f"[DRY_RUN] 2-3. Download {file_id} in-memory & create "
+                f"{', '.join(variant_names)} in {DEST_FOLDER_PATH}"
             )
             logger.record(
-                "factory",
+                "variants",
+                "resize",
                 "file",
                 file_id,
                 old_path,
                 new_path,
                 "planned",
-                f"factory={factory_label}",
+                ",".join(variant_names),
             )
             continue
 
@@ -439,6 +454,7 @@ def main() -> None:
             image_bytes = download_file_bytes(session, file_id)
             logger.record(
                 "download",
+                "read",
                 "file",
                 file_id,
                 old_path,
@@ -447,20 +463,31 @@ def main() -> None:
                 f"bytes={len(image_bytes)}",
             )
 
-            factory_resp = run_asset_factory(session, dest_folder_id, filename, image_bytes)
-            logger.record(
-                "factory",
-                "file",
-                file_id,
-                old_path,
-                new_path,
-                "created",
-                json.dumps(factory_resp)[:500],
+            created_variants = create_image_variants(
+                session,
+                dest_folder_id=dest_folder_id,
+                filename=filename,
+                image_bytes=image_bytes,
             )
-            print(f"   Asset Factory processed: {filename} ({len(image_bytes)} bytes)")
+            for variant in created_variants:
+                variant_path = f"{DEST_FOLDER_PATH}/{variant['name']}"
+                logger.record(
+                    "variants",
+                    "create",
+                    "file",
+                    str(variant.get("createdAssetId") or ""),
+                    new_path,
+                    variant_path,
+                    "created",
+                    f"{variant['width']}x{variant['height']} bytes={variant['bytes']}",
+                )
+                print(
+                    f"   Created variant: {variant_path} "
+                    f"({variant['width']}x{variant['height']}, {variant['bytes']} bytes)"
+                )
         except Exception as exc:
-            logger.record("factory", "file", file_id, old_path, new_path, "error", str(exc))
-            print(f"   ERROR in download/Asset Factory for {filename}: {exc}")
+            logger.record("variants", "resize", "file", file_id, old_path, new_path, "error", str(exc))
+            print(f"   ERROR creating variants for {filename}: {exc}")
 
         time.sleep(REQUEST_DELAY_SECONDS)
 

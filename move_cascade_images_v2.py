@@ -63,8 +63,8 @@ DEST_FOLDER_PATH = os.environ.get("CASCADE_DEST_FOLDER_PATH", "_assets/images/st
 LIVE_SITE_DOMAIN: str | None = os.environ.get("CASCADE_LIVE_SITE_DOMAIN", "https://yourdomain.com")
 
 # Safety toggles: False executes live moves, edits, and publishes
-DRY_RUN = env_bool("CASCADE_DRY_RUN", True)
-SMOKE_TEST_ONLY = env_bool("CASCADE_SMOKE_TEST_ONLY", True)
+DRY_RUN = env_bool("CASCADE_DRY_RUN", False)
+SMOKE_TEST_ONLY = env_bool("CASCADE_SMOKE_TEST_ONLY", False)
 
 # Networking & retry settings
 CONNECT_TIMEOUT = 5.0
@@ -73,11 +73,19 @@ MAX_RETRIES = 4
 BASE_BACKOFF_SECONDS = 1.0
 REQUEST_DELAY_SECONDS = 0.2
 
+# Asset Factory configuration (prefer ID over display name)
+# VERIFY SWAGGER: Confirm whether your endpoint expects ID, path, or name.
+ASSET_FACTORY_ID = os.environ.get("CASCADE_ASSET_FACTORY_ID", "5ba6ec100a0000eb536e01a3ea27016d").strip()
+ASSET_FACTORY_NAME = os.environ.get("CASCADE_ASSET_FACTORY_NAME", "Responsive Image").strip()
+
 # Audit/manifest output directory
 LOG_DIR = Path(os.environ.get("CASCADE_LOG_DIR", str(PROJECT_DIR / "cascade_migration_logs")))
 
 # VERIFY SWAGGER: Confirm auth transport (Bearer header vs. payload/query apiKey).
 AUTH_MODE = os.environ.get("CASCADE_AUTH_MODE", "bearer")  # "bearer" | "query_apikey"
+
+# Filter to raster hero formats before calling the plug-in
+SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
 # Only mutate these content fields during untracked reference updates.
 # VERIFY SWAGGER: Confirm exact property names on page/block/format payloads.
@@ -351,113 +359,115 @@ def main() -> None:
     logger = MigrationLogger(LOG_DIR)
     session = build_session()
 
-    print(f"Starting Cascade image migration (DRY_RUN={DRY_RUN}, AUTH_MODE={AUTH_MODE})")
+    print(f"Starting Cascade hero migration (DRY_RUN={DRY_RUN}, AUTH_MODE={AUTH_MODE})")
     dest_folder = get_folder(session, DEST_FOLDER_PATH)
     dest_folder_id = str(dest_folder["id"])
 
     source_folder = get_folder(session, SOURCE_FOLDER_PATH)
     children = source_folder.get("children", [])
     files = [c for c in children if isinstance(c, dict) and c.get("type") == "file"]
+
     print(f"Destination verified: {DEST_FOLDER_PATH} (id={dest_folder_id})")
     print(f"Found {len(files)} file assets in {SOURCE_FOLDER_PATH}.")
-
-    if DRY_RUN:
-        print(f"DRY_RUN?: {DRY_RUN}")
+    print(f"DRY_RUN?: {DRY_RUN}")
+    print(f"SMOKE_TEST_ONLY: {SMOKE_TEST_ONLY}")
 
     if SMOKE_TEST_ONLY:
-        print("SMOKE_TEST_ONLY= True; exiting after connection and folder verification.")
+        print("SMOKE_TEST_ONLY=True; exiting after connection and folder verification.")
         return
 
-    publish_queue: set[tuple[str, str, str]] = set()
-    moved_entries: list[tuple[str, str, str]] = []  # (file_id, old_path, filename)
-
-    print("\n--- Phase 1: Move Files & Capture Tracked Relationships ---")
     for item in files:
         file_id = str(item["id"])
         path_info = item.get("path", {})
-        file_path = path_info.get("path") if isinstance(path_info, dict) else f"{SOURCE_FOLDER_PATH}/{item.get('name', '')}"
-        filename = file_path.rstrip("/").split("/")[-1]
+        old_path = (
+            path_info.get("path")
+            if isinstance(path_info, dict)
+            else f"{SOURCE_FOLDER_PATH}/{item.get('name', '')}"
+        )
+        filename = old_path.rstrip("/").split("/")[-1]
         new_path = f"{DEST_FOLDER_PATH}/{filename}"
+        ext = Path(filename).suffix.lower()
 
-        rels = get_relationships(session, "file", file_id)
-        for rel in rels:
-            r_type = str(rel.get("type", ""))
-            r_id = str(rel.get("id", ""))
-            r_path = str(rel.get("path", {}).get("path", "")) if isinstance(rel.get("path"), dict) else ""
-            if r_type in {"page", "file", "block"} and r_id:
-                publish_queue.add((r_type, r_id, r_path))
-
+        # 1. Move image (Cascade handles tracked chooser/picker references implicitly)
         if DRY_RUN:
-            print(f"[DRY_RUN] Would move {file_path} -> {new_path} (refs={len(rels)})")
-            logger.record("phase_1", "move", "file", file_id, file_path, new_path, "planned", f"refs={len(rels)}")
-            moved_entries.append((file_id, file_path, filename))
-            continue
-
-        try:
-            move_file(session, file_id, dest_folder_id)
-            moved_entries.append((file_id, file_path, filename))
-            logger.record("phase_1", "move", "file", file_id, file_path, new_path, "moved", f"refs={len(rels)}")
-            print(f"Moved: {file_path} -> {new_path}")
-        except Exception as exc:
-            logger.record("phase_1", "move", "file", file_id, file_path, new_path, "error", str(exc))
-            print(f"ERROR moving {file_path}: {exc}")
-        time.sleep(REQUEST_DELAY_SECONDS)
-
-    print("\n--- Phase 2: Field-Scoped Updates for Untracked References ---")
-    for file_id, old_file_path, filename in moved_entries:
-        old_rel = f"/{SOURCE_FOLDER_PATH}/{filename}"
-        new_rel = f"/{DEST_FOLDER_PATH}/{filename}"
-        patterns = build_replacement_patterns(filename)
-
-        matches = search_untracked_references(session, old_rel)
-        for match in matches:
-            m_type = str(match.get("type", ""))
-            m_id = str(match.get("id", ""))
-            m_path = str(match.get("path", {}).get("path", "")) if isinstance(match.get("path"), dict) else ""
-            if not m_type or not m_id:
-                continue
-
-            if DRY_RUN:
-                print(f"[DRY_RUN] Would inspect/edit [{m_type}] {m_path} for {old_rel} -> {new_rel}")
-                logger.record("phase_2", "edit_scoped", m_type, m_id, old_rel, new_rel, "planned", m_path)
-                continue
-
+            print(f"[DRY_RUN] 1. Move {old_path} -> {new_path}")
+            logger.record("move", "file", file_id, old_path, new_path, "planned", "")
+        else:
             try:
-                asset_obj = read_asset(session, m_type, m_id)
-                counter = [0]
-                updated_obj = replace_in_scoped_fields(asset_obj, patterns, change_counter=counter)
-                if counter[0] == 0:
-                    logger.record("phase_2", "edit_scoped", m_type, m_id, old_rel, new_rel, "skipped", "no scoped match")
-                    continue
-
-                edit_asset(session, m_type, m_id, updated_obj)
-                publish_queue.add((m_type, m_id, m_path))
-                logger.record("phase_2", "edit_scoped", m_type, m_id, old_rel, new_rel, "updated", f"replacements={counter[0]}")
-                print(f"Updated [{m_type}] {m_path} ({counter[0]} replacements)")
+                move_file(session, file_id, dest_folder_id)
+                logger.record("move", "file", file_id, old_path, new_path, "moved", "")
+                print(f"1. Moved: {old_path} -> {new_path}")
             except Exception as exc:
-                logger.record("phase_2", "edit_scoped", m_type, m_id, old_rel, new_rel, "error", str(exc))
-                print(f"ERROR editing [{m_type}] {m_path}: {exc}")
+                logger.record("move", "file", file_id, old_path, new_path, "error", str(exc))
+                print(f"ERROR moving {old_path}: {exc}")
+                continue
             time.sleep(REQUEST_DELAY_SECONDS)
 
-    print(f"\n--- Phase 3: Publish {len(publish_queue)} Queued Assets ---")
-    for asset_type, asset_id, asset_path in sorted(publish_queue):
+        # Filter to supported raster hero formats before calling the Asset Factory
+        if ext not in SUPPORTED_EXTENSIONS:
+            logger.record(
+                "factory",
+                "file",
+                file_id,
+                old_path,
+                new_path,
+                "skipped",
+                f"unsupported ext {ext}",
+            )
+            print(f"   Skipping Asset Factory for {filename} (unsupported extension: {ext})")
+            continue
+
+        # 2. Download image bytes in memory & 3. Call Asset Factory plug-in
         if DRY_RUN:
-            print(f"[DRY_RUN] Would publish [{asset_type}] {asset_path} ({asset_id})")
-            logger.record("phase_3", "publish", asset_type, asset_id, asset_path, asset_path, "planned", "")
+            factory_label = ASSET_FACTORY_ID or ASSET_FACTORY_NAME or "<unset>"
+            print(
+                f"[DRY_RUN] 2-3. Download {file_id} in-memory & invoke Asset Factory "
+                f"({factory_label})"
+            )
+            logger.record(
+                "factory",
+                "file",
+                file_id,
+                old_path,
+                new_path,
+                "planned",
+                f"factory={factory_label}",
+            )
             continue
 
         try:
-            publish_asset(session, asset_type, asset_id)
-            logger.record("phase_3", "publish", asset_type, asset_id, asset_path, asset_path, "queued", "")
-            print(f"Queued publish: [{asset_type}] {asset_path}")
+            image_bytes = download_file_bytes(session, file_id)
+            logger.record(
+                "download",
+                "file",
+                file_id,
+                old_path,
+                new_path,
+                "ok",
+                f"bytes={len(image_bytes)}",
+            )
+
+            factory_resp = run_asset_factory(session, dest_folder_id, filename, image_bytes)
+            logger.record(
+                "factory",
+                "file",
+                file_id,
+                old_path,
+                new_path,
+                "created",
+                json.dumps(factory_resp)[:500],
+            )
+            print(f"   Asset Factory processed: {filename} ({len(image_bytes)} bytes)")
         except Exception as exc:
-            logger.record("phase_3", "publish", asset_type, asset_id, asset_path, asset_path, "error", str(exc))
-            print(f"ERROR publishing [{asset_type}] {asset_path}: {exc}")
+            logger.record("factory", "file", file_id, old_path, new_path, "error", str(exc))
+            print(f"   ERROR in download/Asset Factory for {filename}: {exc}")
+
         time.sleep(REQUEST_DELAY_SECONDS)
 
     logger.write_csv_summary()
     print(f"\nManifest written to: {logger.jsonl_path}")
     print(f"CSV summary written to: {logger.csv_path}")
+    print("Next step: Manually run your site-wide publish in Cascade CMS and verify CDN/Velocity output.")
 
 
 if __name__ == "__main__":

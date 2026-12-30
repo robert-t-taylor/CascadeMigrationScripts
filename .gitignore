@@ -1,0 +1,19 @@
+# Migration manifests & audit logs (may contain paths or sensitive details)
+cascade_migration_logs/
+
+# Python virtual environment & build artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Local environment secrets
+.env
+.env.*
+
+# macOS metadata
+.DS_Store
